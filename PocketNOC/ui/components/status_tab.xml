@@ -1,0 +1,12 @@
+<component>
+    <view extends="lv_obj" width="240" height="280" scrollable="false">
+        <style name="transparent"/>
+        <lv_label text="Services" align="top_mid" y="6" style_text_font="lv_font_montserrat_30"/>
+        <service_row x="8" y="46" name="Router" info="ping 3 ms" dot="0x4caf50"/>
+        <service_row x="8" y="87" name="Home server" info="200 OK  41 ms" dot="0x4caf50"/>
+        <service_row x="8" y="128" name="DNS" info="12 ms" dot="0x4caf50"/>
+        <service_row x="8" y="169" name="GitHub" info="200 OK  180 ms" dot="0x4caf50"/>
+        <service_row x="8" y="210" name="Website" info="timeout" dot="0xf44336"/>
+        <lv_label text="4 of 5 up" align="top_mid" y="252" style_text_font="lv_font_montserrat_16"/>
+    </view>
+</component>

@@ -1,0 +1,5 @@
+<project>
+    <displays>
+        <display name="pocketnoc" width="240" height="320"/>
+    </displays>
+</project>

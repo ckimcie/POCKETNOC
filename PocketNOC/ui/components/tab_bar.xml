@@ -1,0 +1,17 @@
+<component>
+    <view extends="lv_obj" width="240" height="40" scrollable="false" style_radius="0">
+        <style name="card"/>
+        <lv_button width="60" height="40" x="0" y="0" style_radius="0" style_pad_all="0" style_shadow_width="0" style_bg_opa="0%" style_bg_opa:pressed="30%">
+            <lv_label text="&#xF015;&#10;Home" align="center" style_text_align="center"/>
+        </lv_button>
+        <lv_button width="60" height="40" x="60" y="0" style_radius="0" style_pad_all="0" style_shadow_width="0" style_bg_opa="0%" style_bg_opa:pressed="30%">
+            <lv_label text="&#xF00B;&#10;Status" align="center" style_text_align="center"/>
+        </lv_button>
+        <lv_button width="60" height="40" x="120" y="0" style_radius="0" style_pad_all="0" style_shadow_width="0" style_bg_opa="0%" style_bg_opa:pressed="30%">
+            <lv_label text="&#xF013;&#10;Tools" align="center" style_text_align="center"/>
+        </lv_button>
+        <lv_button width="60" height="40" x="180" y="0" style_radius="0" style_pad_all="0" style_shadow_width="0" style_bg_opa="0%" style_bg_opa:pressed="30%">
+            <lv_label text="&#xF06E;&#10;Info" align="center" style_text_align="center"/>
+        </lv_button>
+    </view>
+</component>

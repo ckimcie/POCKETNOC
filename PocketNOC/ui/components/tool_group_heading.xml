@@ -1,0 +1,8 @@
+<component>
+    <api>
+        <prop name="text" type="string" default=""/>
+        <prop name="color" type="color" default="0x03a9f4"/>
+    </api>
+    <view extends="lv_label" text="$text" width="100%" style_text_font="lv_font_montserrat_16"
+          style_text_color="$color" style_pad_top="8"/>
+</component>

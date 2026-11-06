@@ -1,0 +1,14 @@
+<screen>
+    <view width="240" height="320" scrollable="false">
+        <style name="page"/>
+        <lv_tileview width="100%" height="280" align="top_left" scrollbar_mode="off" style_bg_color="#c_bg">
+            <lv_tileview-tile column="0" row="0" dir="right"><home_tab/></lv_tileview-tile>
+            <lv_tileview-tile column="1" row="0" dir="hor"><status_tab/></lv_tileview-tile>
+            <lv_tileview-tile column="2" row="0" dir="hor"><tools_tab/></lv_tileview-tile>
+            <lv_tileview-tile column="3" row="0" dir="left"><info_tab/></lv_tileview-tile>
+        </lv_tileview>
+        <tab_bar align="bottom_mid"/>
+        <!-- alarm banner: hidden normally; untick "hidden" in the editor to preview it -->
+        <alarm_banner align="top_mid" y="4" hidden="true"/>
+    </view>
+</screen>

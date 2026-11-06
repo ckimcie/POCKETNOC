@@ -1,0 +1,12 @@
+<component>
+    <api>
+        <prop name="icon" type="string" default=""/>
+        <prop name="caption" type="string" default=""/>
+        <prop name="bg" type="color" default="0x232c37"/>
+    </api>
+    <view extends="lv_button" width="44" height="44" style_radius="10" style_shadow_width="0" style_pad_all="0"
+          style_bg_color="$bg" style_bg_color:pressed="#c_accent_pressed">
+        <lv_label text="$icon" align="top_mid" y="4" style_text_font="lv_font_montserrat_16" style_text_color="#c_text"/>
+        <lv_label text="$caption" align="bottom_mid" y="-3" style_text_font="lv_font_montserrat_14" style_text_color="#c_text" style_text_letter_space="-1"/>
+    </view>
+</component>

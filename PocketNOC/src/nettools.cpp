@@ -33,18 +33,12 @@
 #endif
 
 // colours: keep in step with UI_DARK in main.cpp
-#define NT_DARK 1
-#if NT_DARK
-  #define NT_BG       lv_color_hex(0x0f141a)
-  #define NT_TEXT     lv_color_hex(0xe6ebf0)
-  #define NT_CHART_BG lv_color_hex(0x1a222b)
-  #define NT_GRID     lv_color_hex(0x364352)
-#else
-  #define NT_BG       lv_color_hex(0xffffff)
-  #define NT_TEXT     lv_color_hex(0x1c2530)
-  #define NT_CHART_BG lv_color_hex(0xf2f4f6)
-  #define NT_GRID     lv_color_hex(0xd0d6dc)
-#endif
+extern bool ui_dark;   // set in main.cpp from the saved theme
+#define NT_BG       (ui_dark ? lv_color_hex(0x0f141a) : lv_color_hex(0xffffff))
+#define NT_TEXT     (ui_dark ? lv_color_hex(0xe6ebf0) : lv_color_hex(0x1c2530))
+#define NT_CHART_BG (ui_dark ? lv_color_hex(0x1a222b) : lv_color_hex(0xf2f4f6))
+#define NT_CARD     (ui_dark ? lv_color_hex(0x232c37) : lv_color_hex(0xe4e8ec))
+#define NT_GRID     (ui_dark ? lv_color_hex(0x364352) : lv_color_hex(0xd0d6dc))
 
 // ---------- settings from the web config page ----------
 static String g_cfg;
@@ -994,7 +988,622 @@ static void tool_qr()
 }
 
 // ================= the list of tools =================
+// ---------- New devices: remember which MAC addresses are normal on this LAN ----------
+#include "lwip/etharp.h"
+#include "lwip/netif.h"
+#include <Preferences.h>
+
+static const int NEWDEV_MAX = 40;
+
+// MAC address from the ARP table, if this IP answered ARP recently.
+static bool arp_mac(IPAddress ip, uint8_t *mac)
+{
+    ip4_addr_t a;
+    IP4_ADDR(&a, ip[0], ip[1], ip[2], ip[3]);
+    struct netif *n = netif_default;
+    if (!n) return false;
+    struct eth_addr *e = nullptr;
+    const ip4_addr_t *ipr = nullptr;
+    if (etharp_find_addr(n, &a, &e, &ipr) < 0 || !e) return false;
+    memcpy(mac, e->addr, 6);
+    return true;
+}
+
+static void tool_newdev()
+{
+    if (WiFi.status() != WL_CONNECTED) { out_set("Wi-Fi not connected"); return; }
+    uint8_t known[NEWDEV_MAX * 6];
+    int knownN = 0;
+    {
+        Preferences p;
+        p.begin("newdev", true);
+        size_t len = p.getBytesLength("macs");
+        if (len > 0 && len <= sizeof(known) && len % 6 == 0) {
+            p.getBytes("macs", known, len);
+            knownN = (int)(len / 6);
+        }
+        p.end();
+    }
+    bool baseline = (knownN == 0);
+
+    IPAddress me = WiFi.localIP();
+    IPAddress gwip = WiFi.gatewayIP();
+    uint8_t seen[NEWDEV_MAX * 6];
+    int seenN = 0, found = 0, fresh = 0;
+    String out, newOut;
+    for (int h = 1; h <= 254 && !cancelled(); h++) {
+        if (h == me[3]) continue;
+        IPAddress ip(me[0], me[1], me[2], h);
+        uint32_t rtt = 0;
+        ping_once(ip, 150, rtt);           // the probe makes the board ask ARP "who has this address?"
+        uint8_t mac[6];
+        if (arp_mac(ip, mac)) {
+            found++;
+            bool isKnown = false;
+            for (int k = 0; k < knownN; k++) if (memcmp(known + k * 6, mac, 6) == 0) { isKnown = true; break; }
+            if (seenN < NEWDEV_MAX) { memcpy(seen + seenN * 6, mac, 6); seenN++; }
+            char line[64];
+            snprintf(line, sizeof(line), "%s  %02X:%02X:%02X:%02X:%02X:%02X",
+                     ip.toString().c_str(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            if (baseline || isKnown) {
+                out += String(line) + (ip == gwip ? "  (router)" : "") + "\n";
+            } else {
+                fresh++;
+                newOut += String("NEW  ") + line + "\n";
+            }
+        }
+        if (h % 4 == 0 || h == 254) {
+            out_set(fmt("Scanning %u.%u.%u.%d  (%d/254)\nFound: %d   New: %d\n\n", (unsigned)me[0], (unsigned)me[1],
+                        (unsigned)me[2], h, h, found, fresh) + newOut + out);
+        }
+    }
+    if (cancelled()) return;
+
+    String head;
+    if (baseline) {
+        Preferences p;
+        p.begin("newdev", false);
+        p.putBytes("macs", seen, seenN * 6);
+        p.end();
+        head = fmt("Baseline saved: %d devices.\nNext scans flag anything not in it.\n\n", seenN);
+    } else if (fresh) {
+        head = fmt("%d NEW device(s)!\nStays flagged until you run\n'Forget devices' and scan again.\n\n", fresh);
+    } else {
+        head = fmt("No new devices (%d known).\n\n", found);
+    }
+    head += "Only devices that answer ARP show.\nA device that is off is not listed.\n(scans this /24 only)\n\n";
+    out_set(head + newOut + out);
+}
+
+static void tool_forgetdev()
+{
+    Preferences p;
+    p.begin("newdev", false);
+    p.remove("macs");
+    p.end();
+    out_set("Known devices cleared.\nRun 'New devices' to learn the\ndevices on the network now.");
+}
+
+// ---------- Traceroute: ICMP echo with a growing hop limit, on a raw socket ----------
+#include "lwip/sockets.h"
+
+#define TRACE_TARGET "1.1.1.1"      // change to trace somewhere else
+static const int TRACE_MAX_HOPS = 16;
+
+static void tool_trace()
+{
+    if (WiFi.status() != WL_CONNECTED) { out_set("Wi-Fi not connected"); return; }
+    IPAddress target;
+    if (!resolve(String(TRACE_TARGET), target)) { out_set("Cannot resolve " TRACE_TARGET); return; }
+    int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (sock < 0) { out_set("Raw ICMP socket not available\nin this firmware build."); return; }
+    struct timeval tv;
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = (uint32_t)target;
+
+    uint16_t id = (uint16_t)(esp_random() & 0xFFFF);
+    String out = String("Traceroute to ") + target.toString() + "\n\n";
+    out_set(out + "Starting...");
+    bool reached = false;
+    for (int ttl = 1; ttl <= TRACE_MAX_HOPS && !cancelled() && !reached; ttl++) {
+        int t = ttl;
+        setsockopt(sock, IPPROTO_IP, IP_TTL, &t, sizeof(t));
+        uint8_t pkt[16];
+        memset(pkt, 0, sizeof(pkt));
+        pkt[0] = 8;                       // echo request
+        pkt[4] = id >> 8;  pkt[5] = id & 0xFF;
+        pkt[6] = 0;        pkt[7] = (uint8_t)ttl;
+        uint32_t sum = 0;
+        for (int i = 0; i < 16; i += 2) sum += ((uint32_t)pkt[i] << 8) | pkt[i + 1];
+        while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+        uint16_t ck = (uint16_t)(~sum & 0xFFFF);
+        pkt[2] = ck >> 8;  pkt[3] = ck & 0xFF;
+
+        uint32_t t0 = millis();
+        sendto(sock, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst));
+        char line[48];
+        bool got = false;
+        while (millis() - t0 < 1000 && !cancelled()) {
+            uint8_t buf[128];
+            struct sockaddr_in from;
+            socklen_t fl = sizeof(from);
+            int r = recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+            if (r < 0) break;              // receive timeout
+            if (r < 28) continue;
+            int hl = (buf[0] & 0x0F) * 4;
+            if (hl < 20 || hl + 8 > r) continue;
+            const uint8_t *ic = buf + hl;
+            const uint8_t *eid = nullptr;  // where our echo id/seq are, in either answer type
+            if (ic[0] == 0) {              // echo reply: the target itself answered
+                eid = ic + 4;
+                reached = true;
+            } else if (ic[0] == 11) {      // time exceeded: a router on the way answered
+                const uint8_t *in = ic + 8;                 // our original IP header
+                if (in + 20 > buf + r) continue;
+                int ihl = (in[0] & 0x0F) * 4;
+                if (ihl < 20 || in + ihl + 8 > buf + r) continue;
+                eid = in + ihl + 4;
+            } else {
+                continue;
+            }
+            if (((eid[0] << 8) | eid[1]) != id || eid[3] != (uint8_t)ttl) { reached = false; continue; }
+            IPAddress who((uint32_t)from.sin_addr.s_addr);
+            snprintf(line, sizeof(line), "%2d  %s  %lu ms\n", ttl, who.toString().c_str(), (unsigned long)(millis() - t0));
+            out += line;
+            got = true;
+            break;
+        }
+        if (!got) {
+            snprintf(line, sizeof(line), "%2d  *\n", ttl);
+            out += line;
+        }
+        out_set(out);
+    }
+    close(sock);
+    if (cancelled()) return;
+    out += reached ? "\nReached the target." : "\nTarget not reached. Some routers\nnever answer (shown as *).";
+    out_set(out);
+}
+
+// Used by main.cpp for the scheduled scan. Returns the number of devices that are not in the saved
+// baseline, -1 if a tool is busy or Wi-Fi is down, -2 if no baseline exists yet.
+int nettools_scan_new(char *first, size_t firstLen)
+{
+    if (s_busy || WiFi.status() != WL_CONNECTED) return -1;
+    uint8_t known[NEWDEV_MAX * 6];
+    int knownN = 0;
+    {
+        Preferences p;
+        p.begin("newdev", true);
+        size_t len = p.getBytesLength("macs");
+        if (len > 0 && len <= sizeof(known) && len % 6 == 0) {
+            p.getBytes("macs", known, len);
+            knownN = (int)(len / 6);
+        }
+        p.end();
+    }
+    if (knownN == 0) return -2;
+    s_busy = true;
+    if (first && firstLen) first[0] = 0;
+    IPAddress me = WiFi.localIP();
+    int fresh = 0;
+    for (int h = 1; h <= 254; h++) {
+        if (h == me[3]) continue;
+        if (WiFi.status() != WL_CONNECTED) break;
+        IPAddress ip(me[0], me[1], me[2], h);
+        uint32_t rtt = 0;
+        ping_once(ip, 150, rtt);
+        uint8_t mac[6];
+        if (!arp_mac(ip, mac)) continue;
+        bool isKnown = false;
+        for (int k = 0; k < knownN; k++) if (memcmp(known + k * 6, mac, 6) == 0) { isKnown = true; break; }
+        if (isKnown) continue;
+        fresh++;
+        if (first && firstLen && !first[0]) {
+            snprintf(first, firstLen, "%s %02X:%02X:%02X:%02X:%02X:%02X", ip.toString().c_str(),
+                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        }
+    }
+    s_busy = false;
+    return fresh;
+}
+
+// ---------- Connect: pick a network on the screen, type the password, connect and save ----------
+#include <Preferences.h>
+extern volatile bool g_wifiManual;   // main.cpp: pauses the automatic Wi-Fi reconnect while we join a network
+
+static const int CN_MAX = 16;
+static char cn_ssid[CN_MAX][33];
+static int8_t cn_rssi[CN_MAX];
+static bool cn_open[CN_MAX];
+static int cn_count = 0;
+static volatile int cn_sel = -1;
+static volatile int cn_kb = 0;            // 0 waiting, 1 OK pressed
+static volatile bool cn_cancel = false;
+static bool cn_shown = false;
+static lv_obj_t *cn_ov = nullptr, *cn_list = nullptr, *cn_status = nullptr, *cn_ta = nullptr;
+static lv_obj_t *cn_kbd = nullptr, *cn_show = nullptr;
+
+static void cn_on_pick(lv_event_t *e) { cn_sel = (int)(intptr_t)lv_event_get_user_data(e); }
+static void cn_on_cancel(lv_event_t *e) { cn_cancel = true; }
+static void cn_on_kb(lv_event_t *e) { if (lv_event_get_code(e) == LV_EVENT_READY) cn_kb = 1; }
+static void cn_on_show(lv_event_t *e)
+{
+    cn_shown = !cn_shown;
+    lv_textarea_set_password_mode(cn_ta, !cn_shown);
+}
+
+static void cn_status_set(const char *t)
+{
+    lvgl_port_lock(-1);
+    if (cn_status) lv_label_set_text(cn_status, t);
+    lvgl_port_unlock();
+}
+
+// Saves "name, password" at the end of the saved list (same format as the web page), newest last, max 5.
+static void cn_save(const char *ssid, const char *pw)
+{
+    Preferences p;
+    p.begin("statusboard", false);
+    String raw = p.isKey("wifi") ? p.getString("wifi", "") : String("");
+    String keep[5];
+    int k = 0, pos = 0, len = raw.length();
+    while (pos < len) {
+        int eol = raw.indexOf('\n', pos);
+        if (eol < 0) eol = len;
+        String line = raw.substring(pos, eol);
+        pos = eol + 1;
+        line.trim();
+        if (line.length() == 0) continue;
+        int comma = line.indexOf(',');
+        String nm = comma < 0 ? line : line.substring(0, comma);
+        nm.trim();
+        if (nm == ssid) continue;
+        if (k == 4) {
+            for (int j = 0; j < 3; j++) keep[j] = keep[j + 1];
+            keep[3] = line;
+        } else {
+            keep[k++] = line;
+        }
+    }
+    keep[k++] = pw[0] ? String(ssid) + ", " + pw : String(ssid);
+    String joined;
+    for (int j = 0; j < k; j++) {
+        if (j) joined += '\n';
+        joined += keep[j];
+    }
+    p.putString("wifi", joined);
+    p.end();
+}
+
+static String cn_flow()
+{
+    cn_sel = -1;
+    cn_kb = 0;
+    cn_cancel = false;
+    cn_shown = false;
+    cn_count = 0;
+    if (WiFi.getMode() == WIFI_AP) WiFi.mode(WIFI_AP_STA);   // scanning needs the station side
+
+    lvgl_port_lock(-1);
+    cn_ov = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(cn_ov, lv_pct(100), lv_pct(100));
+    lv_obj_set_pos(cn_ov, 0, 0);
+    lv_obj_set_style_radius(cn_ov, 0, 0);
+    lv_obj_set_style_pad_all(cn_ov, 6, 0);
+    lv_obj_set_style_border_width(cn_ov, 0, 0);
+    lv_obj_set_style_bg_color(cn_ov, NT_BG, 0);
+    lv_obj_set_style_bg_opa(cn_ov, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(cn_ov, NT_TEXT, 0);
+    lv_obj_clear_flag(cn_ov, LV_OBJ_FLAG_SCROLLABLE);
+    cn_status = lv_label_create(cn_ov);
+    lv_label_set_long_mode(cn_status, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(cn_status, lv_pct(62));
+    lv_obj_align(cn_status, LV_ALIGN_TOP_LEFT, 0, 4);
+    lv_label_set_text(cn_status, "Scanning...");
+    lv_obj_t *cb = lv_btn_create(cn_ov);
+    lv_obj_set_style_radius(cb, 10, 0);
+    lv_obj_set_style_shadow_width(cb, 0, 0);
+    lv_obj_set_style_bg_color(cb, NT_CARD, 0);
+    lv_obj_set_style_text_color(cb, NT_TEXT, 0);
+    lv_obj_align(cb, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_t *cl = lv_label_create(cb);
+    lv_label_set_text(cl, "Cancel");
+    lv_obj_add_event_cb(cb, cn_on_cancel, LV_EVENT_CLICKED, nullptr);
+    lvgl_port_unlock();
+
+    int n = WiFi.scanNetworks(false, true);   // blocks a few seconds
+    if (cancelled() || cn_cancel) { WiFi.scanDelete(); return "Cancelled."; }
+    for (int i = 0; i < n && cn_count < CN_MAX; i++) {
+        String s = WiFi.SSID(i);
+        if (s.length() == 0 || s.length() > 32 || s.indexOf(',') >= 0 || s.indexOf('\n') >= 0) continue;
+        bool dup = false;
+        for (int k = 0; k < cn_count; k++) if (s == cn_ssid[k]) dup = true;
+        if (dup) continue;
+        strlcpy(cn_ssid[cn_count], s.c_str(), sizeof(cn_ssid[0]));
+        cn_rssi[cn_count] = (int8_t)WiFi.RSSI(i);
+        cn_open[cn_count] = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
+        cn_count++;
+    }
+    WiFi.scanDelete();
+    if (cn_count == 0) return "No networks found.\nMove closer to the router.";
+
+    lvgl_port_lock(-1);
+    lv_label_set_text(cn_status, "Tap a network");
+    cn_list = lv_list_create(cn_ov);
+    lv_obj_set_size(cn_list, lv_pct(100), lv_pct(78));
+    lv_obj_set_style_radius(cn_list, 12, 0);
+    lv_obj_set_style_border_width(cn_list, 0, 0);
+    lv_obj_set_style_bg_color(cn_list, NT_CARD, 0);
+    lv_obj_set_style_bg_opa(cn_list, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(cn_list, NT_TEXT, 0);
+    lv_obj_align(cn_list, LV_ALIGN_TOP_MID, 0, 44);
+    for (int i = 0; i < cn_count; i++) {
+        char line[64];
+        snprintf(line, sizeof(line), "%s  %d dBm%s", cn_ssid[i], (int)cn_rssi[i], cn_open[i] ? "  open" : "");
+        lv_obj_t *b = lv_list_add_btn(cn_list, LV_SYMBOL_WIFI, line);
+        lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(b, NT_TEXT, 0);
+        lv_obj_set_style_border_color(b, NT_GRID, 0);
+        lv_obj_set_style_bg_color(b, lv_palette_darken(LV_PALETTE_BLUE, 3), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(b, cn_on_pick, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+    lvgl_port_unlock();
+
+    while (cn_sel < 0 && !cn_cancel && !cancelled()) vTaskDelay(pdMS_TO_TICKS(50));
+    if (cn_sel < 0) return "Cancelled.";
+    int sel = cn_sel;
+
+    static char pw[72];
+    pw[0] = 0;
+    if (!cn_open[sel]) {
+        lvgl_port_lock(-1);
+        lv_obj_del(cn_list);
+        cn_list = nullptr;
+        lv_label_set_text_fmt(cn_status, "Password for %s", cn_ssid[sel]);
+        cn_ta = lv_textarea_create(cn_ov);
+        lv_textarea_set_one_line(cn_ta, true);
+        lv_textarea_set_password_mode(cn_ta, true);
+        lv_textarea_set_max_length(cn_ta, 63);
+        lv_textarea_set_placeholder_text(cn_ta, "8 to 63 characters");
+        lv_obj_set_width(cn_ta, lv_pct(70));
+        lv_obj_set_style_radius(cn_ta, 10, 0);
+        lv_obj_set_style_bg_color(cn_ta, NT_CARD, 0);
+        lv_obj_set_style_text_color(cn_ta, NT_TEXT, 0);
+        lv_obj_align(cn_ta, LV_ALIGN_TOP_LEFT, 0, 44);
+        cn_show = lv_btn_create(cn_ov);
+        lv_obj_set_style_radius(cn_show, 10, 0);
+        lv_obj_set_style_shadow_width(cn_show, 0, 0);
+        lv_obj_set_style_bg_color(cn_show, NT_CARD, 0);
+        lv_obj_set_style_text_color(cn_show, NT_TEXT, 0);
+        lv_obj_align(cn_show, LV_ALIGN_TOP_RIGHT, 0, 44);
+        lv_obj_t *sl = lv_label_create(cn_show);
+        lv_label_set_text(sl, "Show");
+        lv_obj_add_event_cb(cn_show, cn_on_show, LV_EVENT_CLICKED, nullptr);
+        cn_kbd = lv_keyboard_create(cn_ov);
+        lv_keyboard_set_textarea(cn_kbd, cn_ta);
+        lv_obj_add_event_cb(cn_kbd, cn_on_kb, LV_EVENT_ALL, nullptr);
+        lvgl_port_unlock();
+
+        while (cn_kb == 0 && !cn_cancel && !cancelled()) vTaskDelay(pdMS_TO_TICKS(50));
+        if (cn_kb == 0) return "Cancelled.";
+        lvgl_port_lock(-1);
+        strlcpy(pw, lv_textarea_get_text(cn_ta), sizeof(pw));
+        lv_obj_del(cn_kbd);
+        lv_obj_del(cn_ta);
+        lv_obj_del(cn_show);
+        cn_kbd = cn_ta = cn_show = nullptr;
+        lvgl_port_unlock();
+        size_t pl = strlen(pw);
+        if (pl < 8 || pl > 63) return "The password must be 8 to 63 characters.\nRun Connect again.";
+    } else {
+        lvgl_port_lock(-1);
+        lv_obj_del(cn_list);
+        cn_list = nullptr;
+        lvgl_port_unlock();
+    }
+
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Connecting to %s...\n(up to 15 seconds)", cn_ssid[sel]);
+    cn_status_set(msg);
+    g_wifiManual = true;
+    WiFi.begin(cn_ssid[sel], pw[0] ? pw : nullptr);
+    uint32_t t0 = millis();
+    wl_status_t st = WiFi.status();
+    while (st != WL_CONNECTED && st != WL_CONNECT_FAILED && millis() - t0 < 15000 && !cancelled()) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        st = WiFi.status();
+    }
+    if (st == WL_CONNECTED) {
+        cn_save(cn_ssid[sel], pw);
+        snprintf(msg, sizeof(msg), "Connected to %s\n%s\nSaved. Restarting...", cn_ssid[sel], WiFi.localIP().toString().c_str());
+        cn_status_set(msg);
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        ESP.restart();
+    }
+    WiFi.disconnect(false, false);
+    const char *why = st == WL_CONNECT_FAILED ? "wrong password"
+                    : st == WL_NO_SSID_AVAIL ? "network not found"
+                    : "no answer (wrong password or weak signal)";
+    return String("Could not connect to ") + cn_ssid[sel] + ":\n" + why + ".\nNothing was saved.\nThe board will rejoin its saved\nnetworks on its own.";
+}
+
+static void tool_connect()
+{
+    String result = cn_flow();
+    lvgl_port_lock(-1);
+    if (cn_ov) { lv_obj_del(cn_ov); cn_ov = nullptr; }
+    cn_list = cn_status = cn_ta = cn_kbd = cn_show = nullptr;
+    lvgl_port_unlock();
+    g_wifiManual = false;
+    out_set(result);
+}
+
+// ---------- GitHub: profile, recent repos and recent activity ----------
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+
+static bool gh_get_once(const String &path, const String &tok, JsonDocument &filter, JsonDocument &doc, String &err)
+{
+    if (ESP.getMaxAllocHeap() < 20000) { err = "Not enough free memory right now.\nRun it again in a moment."; return false; }
+    WiFiClientSecure client;
+    client.setInsecure();   // certificates are not verified (as for the service checks)
+    client.setHandshakeTimeout(8);
+    HTTPClient http;
+    http.useHTTP10(true);   // plain body, no chunked encoding
+    http.setTimeout(8000);
+    http.setConnectTimeout(8000);
+    http.setUserAgent("PocketNOC");
+    http.setTimeout(15000);
+    if (!http.begin(client, String("https://api.github.com") + path)) { err = "Bad request"; return false; }
+    http.addHeader("Accept", "application/vnd.github+json");
+    if (tok.length()) http.addHeader("Authorization", String("Bearer ") + tok);
+    int code = http.GET();
+    if (code != 200) {
+        http.end();
+        if (code == 401) err = "GitHub refused the token (401).";
+        else if (code == 404) err = "User not found (404).";
+        else if (code == 403 || code == 429) err = "Rate limited or forbidden (" + String(code) + ").";
+        else if (code < 0) err = String("No connection to GitHub (") + code + ", heap " + String(ESP.getMaxAllocHeap() / 1024) + " KB).";
+        else err = "GitHub answered HTTP " + String(code) + ".";
+        return false;
+    }
+    DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter),
+                                             DeserializationOption::NestingLimit(30));
+    http.end();
+    if (e) { err = String("Could not read the reply: ") + e.c_str(); return false; }
+    return true;
+}
+
+static bool gh_get(const String &path, const String &tok, JsonDocument &filter, JsonDocument &doc, String &err)
+{
+    for (int attempt = 0; attempt < 3; attempt++) {
+        doc.clear();
+        if (gh_get_once(path, tok, filter, doc, err)) return true;
+        if (err.startsWith("GitHub refused") || err.startsWith("User not found") || err.startsWith("Rate limited")) return false;
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+    return false;
+}
+
+static void tool_github()
+{
+    if (WiFi.status() != WL_CONNECTED) { out_set("Wi-Fi not connected"); return; }
+    String user, tok;
+    {
+        Preferences p;
+        p.begin("github", true);
+        user = p.getString("user", "");
+        tok = p.getString("tok", "");
+        p.end();
+    }
+    if (user.length() == 0) {
+        out_set("No GitHub username yet.\nOpen the board's web page,\nthen More tools, then GitHub.");
+        return;
+    }
+    String out, err;
+    char line[112];
+
+    String heap0 = String(ESP.getFreeHeap() / 1024) + "K/" + String(ESP.getMaxAllocHeap() / 1024) + "K";
+    out_set("Loading profile...");
+    {
+        JsonDocument filter, doc;
+        filter["login"] = true;
+        filter["name"] = true;
+        filter["public_repos"] = true;
+        filter["followers"] = true;
+        filter["following"] = true;
+        if (!gh_get(String("/users/") + user, tok, filter, doc, err)) { out_set(err); return; }
+        const char *login = doc["login"] | "?";
+        const char *nm = doc["name"] | "";
+        snprintf(line, sizeof(line), "%s\n@%s   repos %d\nfollowers %d   following %d\n\n",
+                 nm[0] ? nm : login, login, (int)(doc["public_repos"] | 0),
+                 (int)(doc["followers"] | 0), (int)(doc["following"] | 0));
+        out += line;
+    }
+    if (cancelled()) return;
+
+    out_set(out + "Loading repos...");
+    {
+        JsonDocument filter, doc;
+        filter[0]["name"] = true;
+        filter[0]["language"] = true;
+        filter[0]["stargazers_count"] = true;
+        filter[0]["pushed_at"] = true;
+        filter[0]["private"] = true;
+        String path = tok.length() ? String("/user/repos?affiliation=owner&sort=pushed&per_page=6")
+                                   : String("/users/") + user + "/repos?sort=pushed&per_page=6";
+        if (!gh_get(path, tok, filter, doc, err)) {
+            out += "Repos: " + err + "\n\n";
+        } else {
+            out += "Recent repos\n";
+            for (JsonObject r : doc.as<JsonArray>()) {
+                const char *name = r["name"] | "?";
+                const char *lang = r["language"] | "-";
+                const char *pushed = r["pushed_at"] | "";
+                snprintf(line, sizeof(line), "%.18s%s %.8s *%d %.5s\n", name, (r["private"] | false) ? " (p)" : "",
+                         lang, (int)(r["stargazers_count"] | 0), strlen(pushed) > 5 ? pushed + 5 : "");
+                out += line;
+            }
+            out += "\n";
+        }
+    }
+    if (cancelled()) return;
+
+    out_set(out + "Loading activity...");
+    {
+        JsonDocument filter, doc;
+        filter[0]["type"] = true;
+        filter[0]["created_at"] = true;
+        filter[0]["repo"]["name"] = true;
+        filter[0]["payload"]["commits"][0]["message"] = true;
+        if (!gh_get(String("/users/") + user + "/events?per_page=8", tok, filter, doc, err)) {
+            out += "Activity: " + err + "\n";
+        } else {
+            out += "Recent activity\n";
+            int shown = 0;
+            for (JsonObject ev : doc.as<JsonArray>()) {
+                if (++shown > 8) break;
+                const char *type = ev["type"] | "";
+                const char *repo = ev["repo"]["name"] | "";
+                const char *slash = strchr(repo, '/');
+                if (slash) repo = slash + 1;
+                const char *at = ev["created_at"] | "";
+                const char *date = strlen(at) > 5 ? at + 5 : "";
+                if (strcmp(type, "PushEvent") == 0) {
+                    const char *msg = ev["payload"]["commits"][0]["message"] | "";
+                    char m[30];
+                    size_t n = 0;
+                    while (msg[n] && msg[n] != '\n' && n < 26) { m[n] = msg[n]; n++; }
+                    m[n] = 0;
+                    snprintf(line, sizeof(line), "%.5s %.14s: %s\n", date, repo, m);
+                } else {
+                    char t[24];
+                    strlcpy(t, type, sizeof(t));
+                    size_t tl = strlen(t);
+                    if (tl > 5 && strcmp(t + tl - 5, "Event") == 0) t[tl - 5] = 0;
+                    snprintf(line, sizeof(line), "%.5s %s %.14s\n", date, t, repo);
+                }
+                out += line;
+            }
+            if (shown == 0) out += "(nothing recent)\n";
+        }
+    }
+    out += String("\nheap ") + heap0 + " -> " + String(ESP.getFreeHeap() / 1024) + "K/" + String(ESP.getMaxAllocHeap() / 1024) + "K\n";
+    out_set(out);
+}
+
 static const ToolDef TOOLS[] = {
+    {"Wi-Fi", "Connect", tool_connect, 0, false,
+     "Pick a network, type the password, connect and save it"},
     {"Wi-Fi", "Scan networks", tool_scan, 0, true,
      "Nearby access points with signal, channel and security. Warns about open networks and look-alike names."},
     {"Wi-Fi", "Channel map", tool_channels, 1, true,
@@ -1011,6 +1620,12 @@ static const ToolDef TOOLS[] = {
      "Checks 16 common ports on the target host. Only use on hosts you own or manage. Tap Run."},
     {"LAN", "mDNS browser", tool_mdns, 0, false,
      "Lists devices that announce services (web, MQTT, SSH, printers). Takes about 18 seconds. Tap Run."},
+    {"Internet", "Traceroute", tool_trace, 0, false,
+     "Show the routers between the board and 1.1.1.1"},
+    {"LAN", "New devices", tool_newdev, 0, false,
+     "Scan the network and flag unknown MAC addresses"},
+    {"LAN", "Forget devices", tool_forgetdev, 0, false,
+     "Clear the known-devices list"},
     {"LAN", "Wake-on-LAN", tool_wol, 0, false,
      "Sends a magic packet to the MAC set as wol= in Tools settings. Tap Run."},
     {"Internet", "Latency test", tool_latency, 0, true,
@@ -1023,6 +1638,8 @@ static const ToolDef TOOLS[] = {
      "Your address as the internet sees it, with the provider."},
     {"Internet", "HTTP timing", tool_http, 0, false,
      "Splits one request into DNS, TCP, TLS and wait time. Uses url= or your first service. Tap Run."},
+    {"Cloud", "GitHub", tool_github, 0, false,
+     "Your GitHub profile, repos and recent activity"},
     {"IoT", "MQTT inspector", tool_mqtt, 0, false,
      "Live messages from your broker. Set mqtt=, mquser=, mqpass= and mqtopic= in Tools settings. Tap Run."},
     {"IoT", "Bluetooth scan", tool_ble, 0, false,
@@ -1102,6 +1719,29 @@ static void on_menu_click(lv_event_t *e)
     open_tool((int)(intptr_t)lv_event_get_user_data(e));
 }
 
+extern bool ui_dark;   // defined in main.cpp
+
+static lv_color_t tool_group_color(const char *g)
+{
+    lv_palette_t p = LV_PALETTE_BLUE_GREY;
+    if (strcmp(g, "Wi-Fi") == 0) p = LV_PALETTE_LIGHT_BLUE;
+    else if (strcmp(g, "LAN") == 0) p = LV_PALETTE_GREEN;
+    else if (strcmp(g, "Internet") == 0) p = LV_PALETTE_ORANGE;
+    else if (strcmp(g, "Cloud") == 0) p = LV_PALETTE_PURPLE;
+    else if (strcmp(g, "IoT") == 0) p = LV_PALETTE_TEAL;
+    return lv_palette_main(p);
+}
+
+static const char *tool_group_icon(const char *g)
+{
+    if (strcmp(g, "Wi-Fi") == 0) return LV_SYMBOL_WIFI;
+    if (strcmp(g, "LAN") == 0) return LV_SYMBOL_HOME;
+    if (strcmp(g, "Internet") == 0) return LV_SYMBOL_GPS;
+    if (strcmp(g, "Cloud") == 0) return LV_SYMBOL_DIRECTORY;
+    if (strcmp(g, "IoT") == 0) return LV_SYMBOL_CHARGE;
+    return LV_SYMBOL_SETTINGS;
+}
+
 void nettools_build_menu(lv_obj_t *tile)
 {
     lv_obj_t *title = lv_label_create(tile);
@@ -1116,25 +1756,49 @@ void nettools_build_menu(lv_obj_t *tile)
     lv_obj_set_style_border_width(cont, 0, 0);
     lv_obj_set_style_pad_all(cont, 2, 0);
     lv_obj_set_style_pad_row(cont, 6, 0);
+    lv_obj_set_style_pad_column(cont, 6, 0);
     lv_obj_set_style_text_color(cont, NT_TEXT, 0);
-    lv_obj_set_flex_flow(cont, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_flow(cont, LV_FLEX_FLOW_ROW_WRAP);
     lv_obj_set_scroll_dir(cont, LV_DIR_VER);
 
     const char *last = "";
     for (int i = 0; i < TOOL_COUNT; i++) {
-        if (strcmp(last, TOOLS[i].group) != 0) {
-            last = TOOLS[i].group;
+        const char *grp = TOOLS[i].group;
+        lv_color_t gc = tool_group_color(grp);
+        if (strcmp(last, grp) != 0) {
+            last = grp;
             lv_obj_t *h = lv_label_create(cont);
-            lv_label_set_text(h, last);
+            lv_label_set_text_fmt(h, "%s  %s", tool_group_icon(grp), grp);
+            lv_obj_set_width(h, LV_PCT(100));
             lv_obj_set_style_text_font(h, &lv_font_montserrat_16, 0);
-            lv_obj_set_style_text_color(h, lv_palette_main(LV_PALETTE_LIGHT_BLUE), 0);
+            lv_obj_set_style_text_color(h, gc, 0);
+            lv_obj_set_style_pad_top(h, 8, 0);
         }
         lv_obj_t *b = lv_btn_create(cont);
-        lv_obj_set_size(b, LV_PCT(100), 34);
+        lv_obj_set_size(b, 108, 54);
+        lv_obj_set_style_radius(b, 12, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_set_style_bg_color(b, ui_dark ? lv_color_hex(0x232c37) : lv_color_hex(0xe4e8ec), 0);
+        lv_obj_set_style_bg_color(b, lv_palette_darken(LV_PALETTE_BLUE, 3), LV_STATE_PRESSED);
         lv_obj_add_event_cb(b, on_menu_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        lv_obj_t *bar = lv_obj_create(b);            // coloured group bar on the left
+        lv_obj_set_size(bar, 4, 30);
+        lv_obj_align(bar, LV_ALIGN_LEFT_MID, 6, 0);
+        lv_obj_set_style_radius(bar, 2, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_bg_color(bar, gc, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(bar, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+
         lv_obj_t *l = lv_label_create(b);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(l, 86);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(l, NT_TEXT, 0);
         lv_label_set_text(l, TOOLS[i].name);
-        lv_obj_center(l);
+        lv_obj_align(l, LV_ALIGN_LEFT_MID, 16, 0);
     }
 }
 
@@ -1154,6 +1818,10 @@ void nettools_build_page(lv_obj_t *screen)
 
     lv_obj_t *back = lv_btn_create(p_page);
     lv_obj_set_size(back, 84, 30);
+    lv_obj_set_style_radius(back, 10, 0);
+    lv_obj_set_style_shadow_width(back, 0, 0);
+    lv_obj_set_style_bg_color(back, NT_CARD, 0);
+    lv_obj_set_style_bg_color(back, lv_palette_darken(LV_PALETTE_BLUE, 3), LV_STATE_PRESSED);
     lv_obj_align(back, LV_ALIGN_TOP_LEFT, 6, 4);
     lv_obj_add_event_cb(back, on_back_click, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *bl = lv_label_create(back);
@@ -1162,10 +1830,15 @@ void nettools_build_page(lv_obj_t *screen)
 
     lv_obj_t *run = lv_btn_create(p_page);
     lv_obj_set_size(run, 84, 30);
+    lv_obj_set_style_radius(run, 10, 0);
+    lv_obj_set_style_shadow_width(run, 0, 0);
+    lv_obj_set_style_bg_color(run, lv_palette_darken(LV_PALETTE_BLUE, 2), 0);
+    lv_obj_set_style_bg_color(run, lv_palette_darken(LV_PALETTE_BLUE, 3), LV_STATE_PRESSED);
     lv_obj_align(run, LV_ALIGN_TOP_RIGHT, -6, 4);
     lv_obj_add_event_cb(run, on_run_click, LV_EVENT_CLICKED, nullptr);
     p_run_lbl = lv_label_create(run);
     lv_label_set_text(p_run_lbl, "Run");
+    lv_obj_set_style_text_color(p_run_lbl, lv_color_white(), 0);
     lv_obj_center(p_run_lbl);
 
     p_title = lv_label_create(p_page);
@@ -1178,6 +1851,7 @@ void nettools_build_page(lv_obj_t *screen)
     p_chart = lv_chart_create(p_page);
     lv_obj_set_size(p_chart, 228, 70);
     lv_obj_align(p_chart, LV_ALIGN_TOP_LEFT, 6, 62);
+    lv_obj_set_style_radius(p_chart, 10, 0);
     lv_obj_set_style_bg_color(p_chart, NT_CHART_BG, 0);
     lv_obj_set_style_border_width(p_chart, 0, 0);
     lv_obj_set_style_line_color(p_chart, NT_GRID, LV_PART_MAIN);
@@ -1189,13 +1863,16 @@ void nettools_build_page(lv_obj_t *screen)
     p_box = lv_obj_create(p_page);
     lv_obj_set_size(p_box, 228, 206);
     lv_obj_set_pos(p_box, 6, 62);
-    lv_obj_set_style_bg_opa(p_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_radius(p_box, 12, 0);
+    lv_obj_set_style_text_color(p_box, NT_TEXT, 0);
+    lv_obj_set_style_bg_color(p_box, NT_CARD, 0);
+    lv_obj_set_style_bg_opa(p_box, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(p_box, 0, 0);
-    lv_obj_set_style_pad_all(p_box, 2, 0);
+    lv_obj_set_style_pad_all(p_box, 6, 0);
     lv_obj_set_scroll_dir(p_box, LV_DIR_VER);
 
     p_out = lv_label_create(p_box);
-    lv_obj_set_width(p_out, 216);
+    lv_obj_set_width(p_out, 208);
     lv_obj_set_style_text_line_space(p_out, 3, 0);
     lv_label_set_text(p_out, "");
 }
@@ -1209,3 +1886,12 @@ void nettools_open(const char *name)
 void nettools_close() { on_back_click(nullptr); }
 bool nettools_is_open() { return p_page && !lv_obj_has_flag(p_page, LV_OBJ_FLAG_HIDDEN); }
 bool nettools_is_busy() { return s_busy; }
+
+// Used by main.cpp for ping:// service checks. Returns 1 = reply, 0 = no reply, -1 = a tool is using the ICMP helper.
+int nettools_ping(const char *host, uint32_t timeout_ms, uint32_t &rtt)
+{
+    if (s_busy) return -1;
+    IPAddress ip;
+    if (!resolve(String(host), ip)) return 0;
+    return ping_once(ip, timeout_ms, rtt) ? 1 : 0;
+}
