@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>eDEX Lite</title>
+<link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
+<style>
+  :root { --fg:#cfeee6; --accent:#9ff0dc; --dim:rgba(159,240,220,.30); --bg:#000; --folder:#b4e6b4; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family:'Fira Mono','DejaVu Sans Mono',monospace; font-size:11px; overflow:hidden; }
+  #app { display:grid; height:100%; padding:8px 10px; gap:8px 12px; grid-template-columns:270px 1fr 270px; grid-template-rows:16px 1fr; }
+  #top { grid-column:1/4; display:flex; justify-content:space-between; font-size:9px; letter-spacing:4px; opacity:.7; border-bottom:1px solid var(--dim); }
+  #left,#right { display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  #mid { display:grid; grid-template-rows:1fr 215px; gap:10px; min-height:0; min-width:0; }
+  .sec { margin-bottom:9px; }
+  h3 { margin:0 0 5px; padding-bottom:3px; font-size:10px; letter-spacing:2px; font-weight:normal; border-bottom:1px solid var(--dim); display:flex; justify-content:space-between; }
+  h3 i { font-style:normal; opacity:.55; letter-spacing:0; font-size:9px; }
+  #clock { font-size:32px; text-align:center; margin:6px 0 4px; letter-spacing:1px; text-shadow:0 0 10px var(--accent); }
+  .cells { display:grid; grid-template-columns:repeat(4,1fr); gap:4px; border-top:1px solid var(--dim); border-bottom:1px solid var(--dim); padding:4px 0; }
+  .cell { text-align:center; } .cell small { display:block; font-size:8px; opacity:.55; letter-spacing:1px; } .cell b { font-weight:normal; font-size:11px; }
+  .row { display:flex; justify-content:space-between; gap:8px; margin:2px 0; font-size:10px; }
+  .row b { font-weight:normal; opacity:.55; } .row span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cpurow { display:flex; align-items:center; justify-content:space-between; margin:3px 0; font-size:10px; }
+  .cpurow canvas { width:140px; height:34px; border:1px solid var(--dim); }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); text-align:center; margin-top:4px; }
+  .stats small { display:block; font-size:8px; opacity:.55; } .stats b { font-weight:normal; }
+  canvas { display:block; }
+  #memc { width:100%; height:48px; }
+  .bar { height:5px; background:rgba(159,240,220,.12); }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .4s; box-shadow:0 0 6px var(--accent); }
+  .pr { display:grid; grid-template-columns:44px 1fr 40px 40px; gap:4px; font-size:10px; margin:2px 0; }
+  .pr.h { opacity:.5; font-size:9px; } .pr span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #termframe { border:1px solid var(--dim); padding:8px; display:flex; flex-direction:column; min-height:0; min-width:0;
+    clip-path:polygon(0 0,calc(100% - 18px) 0,100% 18px,100% 100%,18px 100%,0 calc(100% - 18px)); }
+  #tabs { display:flex; gap:4px; margin-bottom:6px; }
+  .tab { flex:1; text-align:center; padding:3px 0; font-size:10px; border:1px solid var(--dim); opacity:.55; cursor:pointer; user-select:none;
+    clip-path:polygon(8px 0,100% 0,calc(100% - 8px) 100%,0 100%); }
+  .tab.on { background:var(--accent); color:#000; opacity:1; }
+  #termwrap { flex:1; min-height:0; position:relative; }
+  .tp { position:absolute; inset:0; }
+  #bottom { display:grid; grid-template-columns:1fr 1.25fr; gap:10px; min-height:0; }
+  #fsbox,#kbbox { display:flex; flex-direction:column; min-height:0; min-width:0; }
+  #files { flex:1; min-height:0; overflow-y:auto; display:grid; grid-template-columns:repeat(auto-fill,minmax(62px,1fr)); gap:2px; align-content:start; }
+  .tile { display:flex; flex-direction:column; align-items:center; gap:2px; padding:4px 2px; font-size:9px; cursor:pointer; overflow:hidden; }
+  .tile:hover { background:rgba(159,240,220,.12); }
+  .tile svg { width:28px; height:24px; fill:var(--folder); }
+  .tile.f svg { fill:none; stroke:var(--fg); opacity:.55; }
+  .tile.f { cursor:default; } .tile.f:hover { background:none; }
+  .tile span { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #mountrow { font-size:9px; margin-top:4px; opacity:.85; } #mountrow .bar { margin-top:2px; }
+  .kb { display:flex; flex-direction:column; gap:3px; flex:1; min-height:0; }
+  .kr { display:flex; gap:3px; flex:1; min-height:0; }
+  .key { min-width:0; display:flex; align-items:center; justify-content:center; font-size:10px; border:1px solid var(--dim); cursor:pointer; user-select:none; }
+  .key:hover { background:rgba(159,240,220,.12); }
+  .key.on { background:var(--accent); color:#000; box-shadow:0 0 8px var(--accent); }
+  .key.mod { background:rgba(159,240,220,.3); }
+  #globe { width:100%; height:auto; }
+  #boot { position:fixed; inset:0; background:#000; z-index:99; padding:24px; overflow:hidden; font-size:12px; transition:opacity .6s; }
+  #boot h1 { letter-spacing:6px; font-weight:normal; margin:0 0 10px; color:var(--accent); }
+</style></head>
+<body>
+<div id="boot"><h1>eDEX LITE</h1><div id="bootlog"></div></div>
+<div id="app">
+  <div id="top"><span>PANEL</span><span>SYSTEM</span></div>
+
+  <div id="left">
+    <div class="sec">
+      <div id="clock">-- : -- : --</div>
+      <div class="cells">
+        <div class="cell"><small id="yr"></small><b id="md"></b></div>
+        <div class="cell"><small>UPTIME</small><b id="up"></b></div>
+        <div class="cell"><small>TYPE</small><b id="ostype"></b></div>
+        <div class="cell"><small>POWER</small><b id="pow"></b></div>
+      </div>
+    </div>
+    <div class="sec">
+      <div class="row"><b>MANUFACTURER</b><b>MODEL</b></div>
+      <div class="row"><span id="manu"></span><span id="model"></span></div>
+      <div class="row"><b>CHASSIS</b></div><div class="row"><span id="chassis"></span></div>
+    </div>
+    <div class="sec"><h3>CPU USAGE <i id="cpumodel"></i></h3>
+      <div class="cpurow"><div><div id="lblA"></div><div id="avgA"></div></div><canvas id="gA" width="140" height="34"></canvas></div>
+      <div class="cpurow"><div><div id="lblB"></div><div id="avgB"></div></div><canvas id="gB" width="140" height="34"></canvas></div>
+      <div class="stats">
+        <div><small>TEMP</small><b id="temp"></b></div><div><small>SPD</small><b id="spd"></b></div>
+        <div><small>MAX</small><b id="max"></b></div><div><small>TASKS</small><b id="tasks"></b></div>
+      </div>
+    </div>
+    <div class="sec"><h3>MEMORY <i id="memtxt"></i></h3><canvas id="memc" width="250" height="48"></canvas>
+      <h3 style="margin-top:6px">SWAP <i id="swaptxt"></i></h3><div class="bar"><div id="swapb"></div></div></div>
+    <div class="sec"><h3>TOP PROCESSES <i>PID | NAME | CPU | MEM</i></h3><div id="pl"></div></div>
+  </div>
+
+  <div id="mid">
+    <div id="termframe"><div id="tabs"></div><div id="termwrap"></div></div>
+    <div id="bottom">
+      <div id="fsbox"><h3>FILESYSTEM <i id="cwd"></i></h3><div id="files"></div>
+        <div id="mountrow"><span id="mount"></span><div class="bar"><div id="mountbar"></div></div></div></div>
+      <div id="kbbox"><div class="kb" id="kb"></div></div>
+    </div>
+  </div>
+
+  <div id="right">
+    <div class="sec"><h3>NETWORK STATUS <i id="netstate"></i></h3>
+      <div class="row"><b>IPv4</b><span id="ip"></span></div>
+      <div class="row"><b>PING</b><span id="ping"></span></div></div>
+    <div class="sec"><h3>WORLD VIEW</h3><canvas id="globe" width="250" height="210"></canvas></div>
+    <div class="sec"><h3>NETWORK TRAFFIC <i id="nettot"></i></h3>
+      <canvas id="netc" width="250" height="60" style="width:100%;border:1px solid var(--dim)"></canvas>
+      <div class="row"><b>DOWN</b><span id="rx"></span></div><div class="row"><b>UP</b><span id="tx"></span></div></div>
+  </div>
+</div>
+<script src="renderer.js"></script>
+</body></html>

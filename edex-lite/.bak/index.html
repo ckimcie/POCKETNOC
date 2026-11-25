@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>eDEX Lite</title>
+<link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
+<style>
+  :root { --fg:#aacfd1; --accent:#00e5ff; --bg:#05080c; --panel:#0a1118; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family:monospace; overflow:hidden; }
+  #app { display:grid; grid-template-columns:260px 1fr 280px; gap:10px; height:100%; padding:10px; }
+  .panel { background:var(--panel); border:1px solid rgba(0,229,255,.35); box-shadow:0 0 12px rgba(0,229,255,.15) inset; padding:12px; overflow:hidden; display:flex; flex-direction:column; min-height:0; }
+  h3 { margin:0 0 8px; font-size:12px; letter-spacing:2px; color:var(--accent); font-weight:normal; border-bottom:1px solid rgba(0,229,255,.25); padding-bottom:4px; }
+  #clock { font-size:42px; color:var(--accent); text-align:center; margin:6px 0; text-shadow:0 0 10px var(--accent); }
+  #date { text-align:center; font-size:12px; margin-bottom:14px; }
+  .row { font-size:12px; margin:4px 0; display:flex; justify-content:space-between; gap:8px; }
+  .bar { height:8px; background:rgba(0,229,255,.12); margin:2px 0 10px; }
+  .bar > div { height:100%; background:var(--accent); width:0; transition:width .4s; }
+  #term { flex:1; min-height:0; padding:4px; }
+  #files { overflow-y:auto; flex:1; font-size:12px; }
+  .f { padding:3px 4px; cursor:default; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .f.d { color:var(--accent); cursor:pointer; }
+  .f.d:hover { background:rgba(0,229,255,.15); }
+  #cwd { font-size:11px; opacity:.7; margin-bottom:6px; word-break:break-all; }
+</style></head>
+<body>
+<div id="app">
+  <div class="panel">
+    <h3>CLOCK</h3><div id="clock">--:--:--</div><div id="date"></div>
+    <h3>SYSTEM</h3>
+    <div class="row"><span>HOST</span><span id="host"></span></div>
+    <div class="row"><span>USER</span><span id="user"></span></div>
+    <div class="row"><span>UPTIME</span><span id="up"></span></div>
+    <div class="row"><span>LOAD</span><span id="load"></span></div>
+    <h3 style="margin-top:14px">CPU</h3>
+    <div class="row"><span>USAGE</span><span id="cpuv"></span></div><div class="bar"><div id="cpub"></div></div>
+    <h3>MEMORY</h3>
+    <div class="row"><span>USED</span><span id="ramv"></span></div><div class="bar"><div id="ramb"></div></div>
+  </div>
+  <div class="panel"><h3>TERMINAL</h3><div id="term"></div></div>
+  <div class="panel"><h3>FILES</h3><div id="cwd"></div><div id="files"></div></div>
+</div>
+<script src="renderer.js"></script>
+</body></html>
