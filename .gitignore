@@ -1,0 +1,5 @@
+.pio/
+*.bak
+*.zip
+.patch-backups/
+node_modules/
